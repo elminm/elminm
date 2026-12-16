@@ -22,6 +22,8 @@ jobs:
       - name: Generate stats cards
         run: node scripts/stats.mjs "${{ github.repository_owner }}" dist
         env:
+          # owner's read-only token (Metadata, Contents, Pull requests) so private repos count; optional
+          STATS_TOKEN: ${{ secrets.STATS_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Generate snake animation
