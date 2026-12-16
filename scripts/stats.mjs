@@ -1,38 +1,71 @@
 // Builds the GitHub stats and top-languages cards for the profile README from GitHub's own API, so the README no
 // longer depends on the public github-readme-stats instance (rate-limited, often "Could not fetch total commits").
-// Usage: GITHUB_TOKEN=… node scripts/stats.mjs <login> <out-dir>
+// Usage: STATS_TOKEN=… (or GITHUB_TOKEN=…) node scripts/stats.mjs <login> <out-dir>
+// STATS_TOKEN is the owner's read-only token: with it the cards include private repositories (counts and languages
+// only, never names); with the workflow's GITHUB_TOKEN they show public data.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const [login = "elminm", outDir = "dist"] = process.argv.slice(2);
-const token = process.env.GITHUB_TOKEN;
-if (!token) throw new Error("GITHUB_TOKEN is required");
+let token = process.env.STATS_TOKEN || process.env.GITHUB_TOKEN;
+if (!token) throw new Error("STATS_TOKEN or GITHUB_TOKEN is required");
 
 async function gql(query, variables = {}) {
-  const res = await fetch("https://api.github.com/graphql", {
-    method: "POST",
-    headers: { Authorization: `bearer ${token}`, "Content-Type": "application/json", "User-Agent": "profile-stats" },
-    body: JSON.stringify({ query, variables }),
-  });
+  let res = await post(query, variables);
+  // an expired or revoked STATS_TOKEN: fall back to the workflow token (public data) instead of failing
+  if (res.status === 401 && process.env.STATS_TOKEN && process.env.GITHUB_TOKEN && token !== process.env.GITHUB_TOKEN) {
+    console.warn("STATS_TOKEN was rejected; using GITHUB_TOKEN (public data only)");
+    token = process.env.GITHUB_TOKEN;
+    res = await post(query, variables);
+  }
   const body = await res.json();
   if (!res.ok || body.errors) throw new Error(JSON.stringify(body.errors ?? body));
   return body.data;
 }
 
+function post(query, variables) {
+  return fetch("https://api.github.com/graphql", {
+    method: "POST",
+    headers: { Authorization: `bearer ${token}`, "Content-Type": "application/json", "User-Agent": "profile-stats" },
+    body: JSON.stringify({ query, variables }),
+  });
+}
+
 const { user } = await gql(
   `query($login: String!) {
     user(login: $login) {
+      id
       pullRequests { totalCount }
       repositoriesContributedTo(contributionTypes: [COMMIT, PULL_REQUEST, REPOSITORY]) { totalCount }
       contributionsCollection { contributionYears }
-      repositories(ownerAffiliations: OWNER, isFork: false, privacy: PUBLIC, first: 100) {
-        totalCount
-        nodes { stargazerCount languages(first: 10, orderBy: { field: SIZE, direction: DESC }) { edges { size node { name color } } } }
-      }
     }
   }`,
   { login },
 );
+
+// every owned repository the token can see (private ones too with STATS_TOKEN), page by page
+const repos = [];
+for (let after = null; ;) {
+  const { user: page } = await gql(
+    `query($login: String!, $id: ID!, $after: String) {
+      user(login: $login) {
+        repositories(ownerAffiliations: OWNER, isFork: false, first: 50, after: $after) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            isPrivate stargazerCount
+            languages(first: 10, orderBy: { field: SIZE, direction: DESC }) { edges { size node { name color } } }
+            defaultBranchRef { target { ... on Commit { history(author: { id: $id }) { totalCount } } } }
+          }
+        }
+      }
+    }`,
+    { login, id: user.id, after },
+  );
+  repos.push(...page.repositories.nodes);
+  if (!page.repositories.pageInfo.hasNextPage) break;
+  after = page.repositories.pageInfo.endCursor;
+}
+const privateRepos = repos.filter((r) => r.isPrivate).length;
 
 const years = user.contributionsCollection.contributionYears;
 const perYear = await gql(
@@ -44,18 +77,22 @@ const perYear = await gql(
 );
 const yearly = Object.values(perYear.user);
 const thisYear = perYear.user[`y${Math.max(...years)}`];
+// GitHub's contribution counts hide most private commits even from the owner, so commits are also counted on each
+// repository's default branch, and the larger of the two is shown
+const branchCommits = repos.reduce((s, r) => s + (r.defaultBranchRef?.target?.history?.totalCount ?? 0), 0);
 const stats = {
-  stars: user.repositories.nodes.reduce((s, r) => s + r.stargazerCount, 0),
-  commits: yearly.reduce((s, y) => s + y.totalCommitContributions, 0),
+  stars: repos.reduce((s, r) => s + r.stargazerCount, 0),
+  commits: Math.max(branchCommits, yearly.reduce((s, y) => s + y.totalCommitContributions, 0)),
   contributions: yearly.reduce((s, y) => s + y.contributionCalendar.totalContributions, 0),
   thisYear: thisYear?.contributionCalendar.totalContributions ?? 0,
-  repos: user.repositories.totalCount,
+  repos: repos.length,
+  privateRepos,
   prs: user.pullRequests.totalCount,
   contributedTo: user.repositoriesContributedTo.totalCount,
 };
 
 const sizes = new Map();
-for (const repo of user.repositories.nodes)
+for (const repo of repos)
   for (const { size, node } of repo.languages.edges) {
     const cur = sizes.get(node.name) ?? { size: 0, color: node.color ?? "#858585" };
     cur.size += size;
@@ -86,19 +123,19 @@ function statsCard() {
   const rows = [
     ["activity", "Total Contributions", stats.contributions],
     ["activity", `Contributions in ${Math.max(...years)}`, stats.thisYear],
-    ["commit", "Public Commits", stats.commits],
+    ["commit", privateRepos ? "Total Commits" : "Public Commits", stats.commits],
     ["pr", "Pull Requests", stats.prs],
-    ["repo", "Public Repositories", stats.repos],
+    ["repo", privateRepos ? "Repositories" : "Public Repositories", stats.repos, privateRepos ? `${fmt(stats.repos)} (${privateRepos} private)` : undefined],
     ["star", "Stars Earned", stats.stars],
     ["repo", "Contributed to", stats.contributedTo],
   ].filter(([, , value]) => value > 0);
   const height = 70 + rows.length * 25 + 10;
   const body = rows
-    .map(([icon, label, value], i) => `
+    .map(([icon, label, value, shown], i) => `
     <g transform="translate(25, ${70 + i * 25})">
       <svg viewBox="0 0 16 16" width="16" height="16" fill="${T.icon}"><path d="${ICONS[icon]}"/></svg>
       <text x="25" y="12.5" fill="${T.text}" font-weight="600" font-size="14">${esc(label)}:</text>
-      <text x="230" y="12.5" fill="${T.text}" font-weight="700" font-size="14">${esc(fmt(value))}</text>
+      <text x="230" y="12.5" fill="${T.text}" font-weight="700" font-size="14">${esc(shown ?? fmt(value))}</text>
     </g>`)
     .join("");
   return `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="${height}" viewBox="0 0 400 ${height}" font-family="${FONT}" role="img" aria-label="GitHub stats">
@@ -134,4 +171,4 @@ function langsCard() {
 mkdirSync(outDir, { recursive: true });
 writeFileSync(join(outDir, "stats.svg"), statsCard());
 writeFileSync(join(outDir, "top-langs.svg"), langsCard());
-console.log(JSON.stringify({ ...stats, langs: langs.map((l) => `${l.name} ${l.pct.toFixed(1)}%`) }));
+console.log(JSON.stringify({ ...stats, branchCommits, langs: langs.map((l) => `${l.name} ${l.pct.toFixed(1)}%`) }));
