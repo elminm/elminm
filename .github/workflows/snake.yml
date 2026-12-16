@@ -17,6 +17,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # stats and languages cards from GitHub's own API (the public github-readme-stats instance kept failing);
+      # runs first, so dist/ belongs to the runner and not to the snake action's root container
+      - name: Generate stats cards
+        run: node scripts/stats.mjs "${{ github.repository_owner }}" dist
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Generate snake animation
         uses: Platane/snk@v3
         with:
@@ -24,12 +31,6 @@ jobs:
           outputs: |
             dist/snake.svg?palette=github-light
             dist/snake-dark.svg?palette=github-dark
-
-      # stats and languages cards from GitHub's own API (the public github-readme-stats instance kept failing)
-      - name: Generate stats cards
-        run: node scripts/stats.mjs "${{ github.repository_owner }}" dist
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push to output branch
         uses: crazy-max/ghaction-github-pages@v4
